@@ -17,7 +17,7 @@
 //! `Id(12)→15`、`Name(27)→30`、`Realm(32)→35`、`ShipParamsId(36)→39`、
 //! `SkinId(37)→40`、`TeamId(38)→41`。两个独立信号互相印证：
 //! 字段 39 = `3550394352` → 舰船表里是「塞勒姆」，而 `playerVehicle` 正是 `PASC710-Salem`；
-//! 字段 15 = `134251365` → 与聊天包里的 `senderId` 完全一致（这就是名字能对上说话人的关键）。
+//! 字段 15 = `100000001` → 与聊天包里的 `senderId` 完全一致（这就是名字能对上说话人的关键）。
 //!
 //! 偏移不再是写死的常量：先试已知偏移，都不行再扫描一遍，见 [`FIELD_OFFSETS`] 与
 //! [`parse_records`]。这样下次 Lesta 再插属性也不用改代码。
@@ -30,8 +30,28 @@ use std::io::Read;
 
 use serde_derive::Serialize;
 
-/// 已知的字段偏移，**新的排在前面**（先按当前版本试）。
-const FIELD_OFFSETS: [u8; 2] = [3, 2];
+/// 26.12 的字段布局：Lesta 在 MaxHealth(26) 与 Name(27) 之间插了一条属性，
+/// 因此 Id 仍是 +3，而 Name/Realm/ShipParamsId/SkinId/TeamId 全部变成 +4。
+/// 已用 2026-12-01 的 26.12 回放实测确认（6 名玩家，Id/Name/Realm/舰船全部自洽）。
+#[derive(Clone, Copy)]
+struct Layout {
+    id: u8,
+    name: u8,
+    realm: u8,
+    ship: u8,
+    skin: u8,
+    team: u8,
+}
+
+/// 已知布局，**新的排在前面**（先按当前版本试）。
+const LAYOUTS: [Layout; 3] = [
+    // 26.12：Id +3，其余 +4
+    Layout { id: 3, name: 4, realm: 4, ship: 4, skin: 4, team: 4 },
+    // 26.10 / 26.11：全部 +3
+    Layout { id: 3, name: 3, realm: 3, ship: 3, skin: 3, team: 3 },
+    // 26.9：全部 +2
+    Layout { id: 2, name: 2, realm: 2, ship: 2, skin: 2, team: 2 },
+];
 
 /// 兜底扫描范围：已知偏移都不匹配时，逐个试 0..=MAX_SCAN_OFFSET。
 const MAX_SCAN_OFFSET: u8 = 6;
@@ -68,12 +88,30 @@ pub struct PlayerRecord {
 /// 尝试从载荷里解析出玩家列表。解析不出来返回 `None`，调用方应回退到老逻辑。
 pub fn parse(payload: &[u8]) -> Option<Vec<PlayerRecord>> {
     for data in inflate_candidates(payload) {
-        // 先按已知偏移试（当前版本排最前），都不匹配再全局扫一遍。
-        let scanned: Vec<u8> = (0..=MAX_SCAN_OFFSET).collect();
-        for &offset in FIELD_OFFSETS.iter().chain(scanned.iter()) {
-            if let Some(list) = parse_records(&data, offset) {
+        // 先按已知布局试（当前版本排最前），都不匹配再按统一偏移全局扫一遍。
+        for &layout in LAYOUTS.iter() {
+            if let Some(list) = parse_records(&data, layout) {
                 tracing::debug!(
-                    "Player list parsed with field offset +{}: {} player(s)",
+                    "Player list parsed with layout id+{} name+{}: {} player(s)",
+                    layout.id,
+                    layout.name,
+                    list.len()
+                );
+                return Some(list);
+            }
+        }
+        for offset in 0..=MAX_SCAN_OFFSET {
+            let layout = Layout {
+                id: offset,
+                name: offset,
+                realm: offset,
+                ship: offset,
+                skin: offset,
+                team: offset,
+            };
+            if let Some(list) = parse_records(&data, layout) {
+                tracing::debug!(
+                    "Player list parsed with scanned field offset +{}: {} player(s)",
                     offset,
                     list.len()
                 );
@@ -191,19 +229,19 @@ fn scan_strs(data: &[u8], field: u8) -> Vec<String> {
 ///
 /// 三条（名字 / 账号 ID / 队伍）必须都齐全且数量一致才认，否则返回 `None` ——
 /// 偏移猜错时这三个字段几乎不可能同时自洽。
-fn parse_records(data: &[u8], offset: u8) -> Option<Vec<PlayerRecord>> {
-    let names = scan_strs(data, P_NAME + offset);
-    let ids = scan_u32s(data, P_ID + offset);
-    let teams = scan_u32s(data, P_TEAM + offset);
+fn parse_records(data: &[u8], layout: Layout) -> Option<Vec<PlayerRecord>> {
+    let names = scan_strs(data, P_NAME + layout.name);
+    let ids = scan_u32s(data, P_ID + layout.id);
+    let teams = scan_u32s(data, P_TEAM + layout.team);
 
     let n = names.len();
     if n == 0 || ids.len() != n || teams.len() != n {
         return None;
     }
 
-    let ships = scan_u32s(data, P_SHIP_ID + offset);
-    let skins = scan_u32s(data, P_SKIN_ID + offset);
-    let realms = scan_strs(data, P_REALM + offset);
+    let ships = scan_u32s(data, P_SHIP_ID + layout.ship);
+    let skins = scan_u32s(data, P_SKIN_ID + layout.skin);
+    let realms = scan_strs(data, P_REALM + layout.realm);
 
     let mut records = Vec::with_capacity(n);
     for k in 0..n {
@@ -250,37 +288,63 @@ mod test {
         put_int(P_TEAM + offset, team, out);
     }
 
+    /// 26.12：Id 仍在 +3，但 Name/Realm/舰船/队伍全部后移到 +4。
+    fn put_record_2612(id: u32, name: &str, team: u32, ship: u32, out: &mut Vec<u8>) {
+        put_int(P_ID + 3, id, out);
+        put_str(P_NAME + 4, name, out);
+        put_str(P_REALM + 4, "RU", out);
+        put_int(P_SHIP_ID + 4, ship, out);
+        put_int(P_SKIN_ID + 4, ship, out);
+        put_int(P_TEAM + 4, team, out);
+    }
+
     /// 26.10：字段偏移 +3
     #[test]
     fn parses_offset_three() {
         let mut raw = Vec::new();
-        put_record(3, 134_251_365, "Podvodnik_Rus_1984", 0, 3_550_394_352, &mut raw);
-        put_record(3, 10_704, "KPOH54", 1, 4_179_539_920, &mut raw);
+        put_record(3, 100_000_001, "PlayerAlpha", 0, 3_550_394_352, &mut raw);
+        put_record(3, 100_000_002, "PlayerBeta", 1, 4_179_539_920, &mut raw);
 
         let list = parse(&zlib(&raw)).expect("偏移 +3 应该解出");
         assert_eq!(list.len(), 2);
-        assert_eq!(list[0].account_id, 134_251_365);
-        assert_eq!(list[0].name, "Podvodnik_Rus_1984");
+        assert_eq!(list[0].account_id, 100_000_001);
+        assert_eq!(list[0].name, "PlayerAlpha");
         assert_eq!(list[0].team, 0);
         assert_eq!(list[0].ship_id, 3_550_394_352);
         assert_eq!(list[0].realm, "RU");
-        assert_eq!(list[1].name, "KPOH54");
+        assert_eq!(list[1].name, "PlayerBeta");
         assert_eq!(list[1].team, 1);
+    }
+
+    /// 26.12：Id +3，其余 +4（MaxHealth 与 Name 之间插入了一条属性）
+    #[test]
+    fn parses_2612_layout() {
+        let mut raw = Vec::new();
+        put_record_2612(100_000_003, "PlayerAlpha", 1, 3_550_394_352, &mut raw);
+        put_record_2612(100_000_004, "PlayerGamma", 1, 4_079_714_576, &mut raw);
+
+        let list = parse(&zlib(&raw)).expect("26.12 布局应该解出");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].account_id, 100_000_003);
+        assert_eq!(list[0].name, "PlayerAlpha");
+        assert_eq!(list[0].team, 1);
+        assert_eq!(list[0].ship_id, 3_550_394_352);
+        assert_eq!(list[1].name, "PlayerGamma");
     }
 
     /// 26.9：字段偏移 +2（老版本必须继续能解）
     #[test]
     fn parses_offset_two() {
         let mut raw = Vec::new();
-        put_record(2, 134_451_334, "NetbuZ", 0, 4_179_539_920, &mut raw);
+        put_record(2, 100_000_005, "PlayerDelta", 0, 4_179_539_920, &mut raw);
         // 两条记录：inflate_candidates 会丢弃解出 <64 字节的流，样本得够长
-        put_record(2, 10_704, "KPOH54", 1, 4_179_539_248, &mut raw);
+        put_record(2, 100_000_002, "PlayerBeta", 1, 4_179_539_248, &mut raw);
 
         let list = parse(&zlib(&raw)).expect("偏移 +2 应该解出");
         assert_eq!(list.len(), 2);
-        assert_eq!(list[0].name, "NetbuZ");
-        assert_eq!(list[0].account_id, 134_451_334);
-        assert_eq!(list[1].name, "KPOH54");
+        assert_eq!(list[0].name, "PlayerDelta");
+        assert_eq!(list[0].account_id, 100_000_005);
+        assert_eq!(list[1].name, "PlayerBeta");
         assert_eq!(list[1].team, 1);
         // 关键：+3 的误匹配不能把 +2 的数据解成别的东西
         assert!(list.iter().all(|p| p.realm == "RU"));
