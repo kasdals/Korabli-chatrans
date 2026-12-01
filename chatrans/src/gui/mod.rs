@@ -10,3 +10,4 @@ pub mod settings;
 pub mod theme;
 
 pub use app::{run_app, run_app_with_args};
+pub use interaction::win32::set_capture_mode;

@@ -16,14 +16,24 @@ fn main() {
     // 带参数（-r / --headless / --help …）= 命令行用法：附着到用户自己的
     // 控制台再初始化日志，输出照常显示在终端里。无参数（双击）= GUI，
     // 一个控制台窗口都不留（release 下已是 windows 子系统）。
-    if std::env::args().len() > 1 {
+    let argv: Vec<String> = std::env::args().collect();
+    // --capture：采集兼容模式，窗口退化成普通窗口，OBS 的窗口采集才看得到
+    let capture = argv.iter().any(|a| a == "--capture");
+    #[cfg(feature = "gui")]
+    if capture {
+        chatrans::gui::set_capture_mode(true);
+    }
+    // 只带 --capture 时等同双击启动：不进 clap，也不挂控制台
+    let capture_only = capture && argv.len() == 2;
+
+    if argv.len() > 1 && !capture_only {
         chatrans::logging::attach_parent_console();
     }
     chatrans::logging::init();
 
-    // 双击启动（无任何参数）：gui feature 下直接进 GUI，绝不经过 clap。
+    // 双击启动（无任何参数）或只带 --capture：gui feature 下直接进 GUI，绝不经过 clap。
     #[cfg(feature = "gui")]
-    if std::env::args().len() == 1 {
+    if argv.len() == 1 || capture_only {
         chatrans::gui::run_app();
         return;
     }

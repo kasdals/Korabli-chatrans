@@ -529,11 +529,32 @@ pub mod win32 {
     pub fn sync_overlay_exstyle(hwnd: isize, transparent: bool, allow_activate: bool) {
         unsafe {
             let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let want = want_exstyle(cur, transparent, allow_activate);
+            let mut want = want_exstyle(cur, transparent, allow_activate);
+            if capture_mode() {
+                // 采集兼容模式（OBS 等）：OBS 枚举窗口时会跳过 WS_EX_TOOLWINDOW，
+                // 清掉它并挂上 APPWINDOW 才能出现在「窗口采集」列表里。
+                // WS_EX_LAYERED 保留 —— OBS 的「Windows 10 (1903+)」捕捉方式走 WGC，
+                // 能正确抓到分层窗口（Rainmeter 同款做法），半透明外观不用牺牲。
+                want &= !WS_EX_TOOLWINDOW;
+                want |= WS_EX_APPWINDOW;
+            }
             if want != cur {
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want);
             }
         }
+    }
+
+    /// 采集兼容模式开关（`--capture` 启动参数打开）。
+    /// 打开后窗口不再设 TOOLWINDOW（改挂 APPWINDOW），OBS 的「窗口采集」能列出并抓到它。
+    static CAPTURE_MODE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    pub fn set_capture_mode(on: bool) {
+        CAPTURE_MODE.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn capture_mode() -> bool {
+        CAPTURE_MODE.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// sync_overlay_exstyle 的目标样式纯函数（可单测）：在 `current` 的
