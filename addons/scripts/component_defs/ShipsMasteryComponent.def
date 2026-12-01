@@ -4,13 +4,13 @@
 
 	<ClientMethods>
 		<startSyncDelay/>
-		<receiveShipMasteryUpdate>
+
+		<receiveShipMasteryData>
 			<Args>
 				<shipID> SHIP_ID </shipID>
-				<masteryData> PYTHON </masteryData>
-				<tasksData> PYTHON </tasksData>
+				<masteryData> MSGPACK_BLOB </masteryData>
 			</Args>
-		</receiveShipMasteryUpdate>
+		</receiveShipMasteryData>
 	</ClientMethods>
 
 	<ofEntity>

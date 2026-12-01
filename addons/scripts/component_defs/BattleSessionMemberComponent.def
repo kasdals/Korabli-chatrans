@@ -29,6 +29,14 @@
 			</Args>
 		</onEnterBattleSession>
 
+		<onPrepareBattleCountdownStart/>
+
+		<onPrepareBattleStart>
+			<Args>
+				<sessionID> ENTITY_ID </sessionID>
+			</Args>
+		</onPrepareBattleStart>
+
 		<onBattlePrepare>
 			<Args>
 				<sessionID> ENTITY_ID </sessionID>
@@ -37,6 +45,9 @@
 				<mapID> INT16 </mapID>
 				<gameMode> GAME_MODE </gameMode>
 			</Args>
+			<ReturnValues>
+				<result> BOOL </result>
+			</ReturnValues>
 		</onBattlePrepare>
 
 		<onLeaveBattle>
@@ -58,6 +69,10 @@
 
 	<ClientMethods>
 		<onEnterBattleSession/>
+
+		<onPrepareBattleCountdownStart/>
+
+		<onPrepareBattleStart/>
 
 		<onBattlePrepare>
 			<Args>

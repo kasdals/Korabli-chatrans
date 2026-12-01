@@ -49,7 +49,7 @@ for r in rows[:5]:
 if write_to:
     with open(write_to, 'w', encoding='utf-8', newline='\n') as f:
         f.write('# index<TAB>ship_id  —— 给 tempArenaInfo.json 里的 playerVehicle 用\n')
-        f.write('# 来源：Korabli 26.11 客户端 res_unpack/content/split/26.11/Ship/*.json 的顶层 id\n')
+        f.write('# 来源：Korabli 26.12 客户端 res_unpack/content/split/26.12/Ship/*.json 的顶层 id\n')
         f.write('# 用法：playerVehicle 形如 PASC710-Salem，取第一个 - 或 _ 之前的部分当 key\n')
         for index, sid in rows:
             f.write(f'{index}\t{sid}\n')

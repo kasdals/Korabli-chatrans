@@ -24,13 +24,13 @@ SUFFIX = re.compile(r'\s*\(<[^)]*\)\s*$')
 HEADER_LINES = {
     'ship_ids.tsv': [
         '# id<TAB>ship display name',
-        '# 中文名来源：DDFantasyV/Korabli_localization_chs 的 global.mo (26.11, 2026-10-28)',
+        '# 中文名来源：DDFantasyV/Korabli_localization_chs 的 global.mo (26.12 客户端, 2026-11-26)',
         '#   通过 ship_index.tsv 的 index 与 IDS_<index>_FULL 对应',
         '# 没有中文名时保留英文（GameParams 配置名后缀）',
     ],
     'ship_names.tsv': [
         '# index<TAB>ship display name',
-        '# 中文名来源：DDFantasyV/Korabli_localization_chs 的 global.mo (26.11, 2026-10-28)',
+        '# 中文名来源：DDFantasyV/Korabli_localization_chs 的 global.mo (26.12 客户端, 2026-11-26)',
         '# 键是 IDS_<index>_FULL 里的 index，用于 tempArenaInfo.json 的 playerVehicle，',
         '# 覆盖包括「没有数字 ID 的新船」在内的全部条目；查不到时回退到 ship_ids.tsv',
     ],

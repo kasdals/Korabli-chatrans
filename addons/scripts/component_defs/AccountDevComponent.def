@@ -228,9 +228,26 @@
 			<Exposed/>
 			<Args>
 				<shipID> SHIP_ID </shipID>
-				<masteryPointsToAdd> UINT64 </masteryPointsToAdd>
+				<points> UINT64 </points>
 			</Args>
 		</addMasteryPoints>
+
+		<updateMasteryTier>
+			<Exposed/>
+			<Args>
+				<shipID> SHIP_ID </shipID>
+				<exp> UINT64 </exp>
+			</Args>
+		</updateMasteryTier>
+
+		<fakeMasteryThresholdsData>
+			<Args>
+				<runs> UINT64 </runs>
+				<shipID> SHIP_ID </shipID>
+				<updatePercentile> BOOL </updatePercentile>
+			</Args>
+			<Exposed/>
+		</fakeMasteryThresholdsData>
 
 		<doMasteryTasks>
 			<Exposed/>

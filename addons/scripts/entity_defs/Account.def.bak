@@ -166,7 +166,7 @@
         <setTrace>
             <Arg>BOOL</Arg>
         </setTrace>
-        <curVersion_26_11_8870015></curVersion_26_11_8870015>
+        <curVersion_26_11_0_8870709></curVersion_26_11_0_8870709>
         <updateSSEProgress>
             <Arg>BLOB</Arg>
             <VariableLengthHeaderSize>
