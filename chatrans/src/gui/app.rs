@@ -597,7 +597,11 @@ impl PanelApp {
     /// 需要翻译的行：缓存命中直接回填；没在途的发给 worker。
     /// 失败不缓存（coordinator 语义）→ pending 移除后，同原文再出现会再试。
     fn request_translations(&mut self) {
-        let team_only = lock_or_recover(&self.store).config().team_only;
+        let (team_only, target_language) = {
+            let store = lock_or_recover(&self.store);
+            let config = store.config();
+            (config.team_only, config.target_language.clone())
+        };
         let texts: Vec<String> = self
             .state
             .visible_rows()
@@ -608,6 +612,12 @@ impl PanelApp {
             .collect();
 
         for text in texts {
+            // 原文已经是目标语言：直接按“无需翻译”回填，绝不发给模型。
+            // 否则廉价模型会把中文（含中文船名）改写成英文。
+            if !client::needs_model_translation(&text, &target_language) {
+                self.state.set_translated(&text, Some(text.clone()));
+                continue;
+            }
             if let Some(translated) = self.coordinator.cache_get(&text) {
                 self.state.set_translated(&text, Some(translated));
                 continue;

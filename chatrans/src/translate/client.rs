@@ -17,15 +17,115 @@ use tracing::warn;
 use super::store::{TranslationEndpoint, WireProtocol};
 
 /// 翻译用的固定提示词。质量靠这个，不靠模型"聪明"。（照抄 addon。）
+/// 语言代码 → 提示词里的语言名。
+///
+/// 不能把配置里的 `zh` 原样丢给模型：廉价模型经常把“翻译成 zh”理解成
+/// “把中文翻成英文”，于是中文聊天和中文船名会被译成英文。这里统一换成
+/// 模型能稳定理解的语言名，配置格式保持不变。
+pub fn language_name(code: &str) -> &str {
+    let code = code.trim();
+    if code.eq_ignore_ascii_case("zh")
+        || code.eq_ignore_ascii_case("zh-cn")
+        || code.eq_ignore_ascii_case("zh-hans")
+        || code.eq_ignore_ascii_case("zh-sg")
+    {
+        "简体中文"
+    } else if code.eq_ignore_ascii_case("zh-tw") || code.eq_ignore_ascii_case("zh-hant") {
+        "繁體中文"
+    } else if code.eq_ignore_ascii_case("en") {
+        "English"
+    } else {
+        code
+    }
+}
+
+fn is_han_char(c: char) -> bool {
+    matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF)
+}
+
+fn is_kana_char(c: char) -> bool {
+    matches!(c as u32, 0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9D)
+}
+
+fn is_hangul_char(c: char) -> bool {
+    matches!(c as u32, 0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F)
+}
+
+fn has_han(text: &str) -> bool {
+    text.chars().any(is_han_char)
+}
+
+fn has_kana(text: &str) -> bool {
+    text.chars().any(is_kana_char)
+}
+
+fn has_hangul(text: &str) -> bool {
+    text.chars().any(is_hangul_char)
+}
+
+fn has_latin(text: &str) -> bool {
+    text.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+/// 原文是否已经是目标语言。
+///
+/// 中文目标下，只要含汉字且不含假名/谚文就视为中文：这类行直接保留原文，
+/// 不再发给模型。这样既守住“中文不要翻成英文”，也不会把中文船名
+/// （如“新泽西”）交给模型改写成 “New Jersey”。
+pub fn is_already_target_language(text: &str, target_language: &str) -> bool {
+    let target = language_name(target_language);
+    if target == "简体中文" || target == "繁體中文" {
+        has_han(text) && !has_kana(text) && !has_hangul(text)
+    } else if target.eq_ignore_ascii_case("English") {
+        !has_han(text) && !has_kana(text) && !has_hangul(text) && has_latin(text)
+    } else {
+        false
+    }
+}
+
+/// 这一行是否需要发给模型。
+///
+/// 已经是目标语言的行、以及纯标点/emoji/数字（没有可翻译字母）的行都跳过：
+/// 前者防止中文被翻成英文，后者避免模型原样返回后被判失败、每帧重试。
+pub fn needs_model_translation(text: &str, target_language: &str) -> bool {
+    text.chars().any(char::is_alphabetic) && !is_already_target_language(text, target_language)
+}
+
+/// 模型返回的译文是否真的落在目标语言上。
+///
+/// 目标中文时至少要有汉字；英文输入若被原样返回（或模型回了一段英文解释），
+/// 这里会判失败，让调用方继续显示原文，而不是把英文当成译文缓存。
+pub fn output_matches_target(translated: &str, target_language: &str) -> bool {
+    let target = language_name(target_language);
+    if target == "简体中文" || target == "繁體中文" {
+        has_han(translated) && !has_kana(translated) && !has_hangul(translated)
+    } else if target.eq_ignore_ascii_case("English") {
+        has_latin(translated)
+    } else {
+        true
+    }
+}
+
 pub fn system_prompt(target_language: &str) -> String {
-    "你是《战舰世界》游戏内聊天的翻译器。把用户给出的一行聊天翻译成".to_string()
-        + target_language
-        + "。\n"
-        + "只输出译文本身：不要解释、不要引号、不要重复原文、不要加\"译文：\"前缀。\n"
-        + "玩家昵称、军团名、舰船型号名保持原文不译；脏话按原意直译，保留原本语气。\n"
-        + "原文已经是"
-        + target_language
-        + "时，原样返回。"
+    let target = language_name(target_language);
+    let mut prompt = String::new();
+    prompt.push_str("你是《战舰世界》游戏内聊天的翻译器，不是聊天助手。你的唯一任务是翻译，不要回答聊天内容。\n");
+    prompt.push_str(&format!("把用户给出的一行聊天翻译成{}。\n", target));
+    prompt.push_str("规则：\n");
+    prompt.push_str(
+        "1. 只输出译文本身：不要解释、不要回答、不要引号、不要重复原文、不要加\"译文：\"前缀。\n",
+    );
+    prompt.push_str("2. 玩家昵称、军团名、舰船型号名保持原文写法，不翻译。\n");
+    prompt.push_str(&format!(
+        "3. 原文中已经是{}的部分必须原样保留，绝对不要翻译成其他语言。\n",
+        target
+    ));
+    prompt.push_str(&format!("4. 如果整行已经是{}，原样返回。\n", target));
+    prompt.push_str("5. 脏话按原意直译，保留原本语气。\n");
+    if target == "简体中文" {
+        prompt.push_str("6. 原文是中文时，输出必须仍是中文；中文船名（如\"新泽西\"）不得改写成英文（如\"New Jersey\"）。\n");
+    }
+    prompt
 }
 
 /// 一次翻译/探测的结果。失败也必须给出人话原因，不能只吞掉。
@@ -337,7 +437,24 @@ pub async fn translate(
             }
             match extract_translated_text(endpoint.protocol, &payload) {
                 Some(translated) if !translated.trim().is_empty() => {
-                    TranslateResult::ok(translated.trim().to_string(), started.elapsed(), status.as_u16())
+                    let translated = translated.trim().to_string();
+                    if !output_matches_target(&translated, target_language) {
+                        return TranslateResult::fail(
+                            "译文不是目标语言",
+                            started.elapsed(),
+                            Some(status.as_u16()),
+                        );
+                    }
+                    if translated == text.trim()
+                        && !is_already_target_language(text, target_language)
+                    {
+                        return TranslateResult::fail(
+                            "模型未翻译",
+                            started.elapsed(),
+                            Some(status.as_u16()),
+                        );
+                    }
+                    TranslateResult::ok(translated, started.elapsed(), status.as_u16())
                 }
                 _ => TranslateResult::fail("响应里没有译文", started.elapsed(), Some(status.as_u16())),
             }
@@ -722,5 +839,44 @@ mod tests {
         };
         // 坏 URL：Err 人话，不 panic（也不会真的发网络）
         assert!(fetch_models(&no_url, Some("sk-test")).await.is_err());
+    }
+
+    #[test]
+    fn language_name_maps_config_codes() {
+        assert_eq!(language_name("zh"), "简体中文");
+        assert_eq!(language_name("zh-CN"), "简体中文");
+        assert_eq!(language_name("zh-tw"), "繁體中文");
+        assert_eq!(language_name("en"), "English");
+        assert_eq!(language_name("ja"), "ja");
+    }
+
+    #[test]
+    fn chinese_lines_are_already_target_language() {
+        assert!(is_already_target_language("看看新泽西三轮车", "zh"));
+        assert!(is_already_target_language("八千万雪", "zh"));
+        assert!(is_already_target_language("push B 点", "zh"));
+        assert!(!is_already_target_language("This is a bit scary.", "zh"));
+        assert!(!is_already_target_language("こんにちは", "zh"));
+        assert!(!is_already_target_language("안녕하세요", "zh"));
+        assert!(!needs_model_translation("看看新泽西三轮车", "zh"));
+        assert!(!needs_model_translation("😂😂", "zh"));
+        assert!(!needs_model_translation("123", "zh"));
+        assert!(needs_model_translation("gg wp", "zh"));
+    }
+
+    #[test]
+    fn translated_output_must_be_target_language() {
+        assert!(output_matches_target("这有点吓人。", "zh"));
+        assert!(!output_matches_target("Look at the New Jersey tricycle.", "zh"));
+        assert!(!output_matches_target("", "zh"));
+        assert!(output_matches_target("Hello world", "en"));
+    }
+
+    #[test]
+    fn system_prompt_uses_language_name_and_guards_chinese() {
+        let prompt = system_prompt("zh");
+        assert!(prompt.contains("简体中文"));
+        assert!(prompt.contains("新泽西"));
+        assert!(!prompt.contains("翻译成zh"));
     }
 }
