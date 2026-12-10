@@ -429,6 +429,7 @@ pub fn apply_resize(start: Rect, edges: EdgeFlags, delta: Vec2) -> Rect {
 #[cfg(windows)]
 pub mod win32 {
     use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
     use tracing::warn;
 
@@ -444,6 +445,14 @@ pub mod win32 {
         fn FindWindowW(class: *const u16, title: *const u16) -> isize;
         fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
         fn SetWindowLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
+        fn CallWindowProcW(
+            prev: isize,
+            hwnd: isize,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize;
+        fn DefWindowProcW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
         fn GetCursorPos(point: *mut POINT) -> i32;
         fn GetWindowRect(hwnd: isize, rect: *mut RECT) -> i32;
         fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
@@ -466,6 +475,9 @@ pub mod win32 {
     }
 
     const GWL_EXSTYLE: i32 = -20;
+    const GWLP_WNDPROC: i32 = -4;
+    const WM_NCHITTEST: u32 = 0x0084;
+    const HTTRANSPARENT: isize = -1;
     const WS_EX_TRANSPARENT: isize = 0x0000_0020;
     const WS_EX_LAYERED: isize = 0x0008_0000;
     const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
@@ -498,16 +510,59 @@ pub mod win32 {
         }
     }
 
-    /// 切换点击穿透（WS_EX_TRANSPARENT）。与雷达 ApplyClickThrough 同一机制。
+    /// 点击穿透状态。
+    ///
+    /// 不能靠 `WS_EX_LAYERED` 做穿透：该样式会让窗口进入
+    /// `SetLayeredWindowAttributes` 的整窗恒定 alpha 路径（实测 alpha=255），
+    /// 把 winit/DWM 的逐像素透明直接杀掉，面板就会变成不透明黑块。
+    /// 这里改用 `WM_NCHITTEST -> HTTRANSPARENT` 子类化，既保留 DWM 透明，
+    /// 又让鼠标真正穿透到游戏窗口；`WS_EX_TRANSPARENT` 仅作为辅助样式。
+    static CLICK_THROUGH: AtomicBool = AtomicBool::new(false);
+    static PREV_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+
+    unsafe extern "system" fn overlay_wndproc(
+        hwnd: isize,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        if msg == WM_NCHITTEST && CLICK_THROUGH.load(Ordering::Relaxed) {
+            return HTTRANSPARENT;
+        }
+        let prev = PREV_WNDPROC.load(Ordering::Relaxed);
+        if prev != 0 {
+            unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) }
+        } else {
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+    }
+
+    fn install_click_through_hook(hwnd: isize) {
+        if PREV_WNDPROC.load(Ordering::Relaxed) != 0 {
+            return;
+        }
+        unsafe {
+            let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, overlay_wndproc as *const () as isize);
+            PREV_WNDPROC.store(prev, Ordering::Relaxed);
+        }
+    }
+
+    /// 切换点击穿透。
     pub fn apply_click_through(hwnd: isize, on: bool) {
+        install_click_through_hook(hwnd);
+        CLICK_THROUGH.store(on, Ordering::Relaxed);
         unsafe {
             let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let next = if on {
-                cur | WS_EX_TRANSPARENT | WS_EX_LAYERED
+            let mut next = if on {
+                cur | WS_EX_TRANSPARENT
             } else {
                 cur & !WS_EX_TRANSPARENT
             };
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+            // 彻底清掉分层样式，恢复 winit 的 DWM 逐像素透明。
+            next &= !WS_EX_LAYERED;
+            if next != cur {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+            }
         }
     }
 
@@ -519,7 +574,8 @@ pub mod win32 {
     /// 面板的标准扩展样式整体校对（QA Bug#3）：
     ///   · WS_EX_TOOLWINDOW 置位 —— 不进 Alt-Tab（设计文档第 3 节第 10 条）；
     ///   · WS_EX_APPWINDOW 清位 —— winit 自己会挂上，导致面板出现在 Alt-Tab；
-    ///   · WS_EX_LAYERED 置位、WS_EX_TRANSPARENT 按 `transparent` 参数；
+    ///   · WS_EX_LAYERED 必须清位（否则整窗恒定 alpha，逐像素透明失效）；
+    ///     WS_EX_TRANSPARENT 按 `transparent` 参数；
     ///   · WS_EX_NOACTIVATE 按 `allow_activate` 参数（S5 QA 修复）：聊天
     ///     查看态保持置位（点击不激活、不抢游戏焦点）；设置视图打开期间
     ///     清除——用户明确要交互，点击必须能激活窗口、键盘才能进输入框；
@@ -533,8 +589,8 @@ pub mod win32 {
             if capture_mode() {
                 // 采集兼容模式（OBS 等）：OBS 枚举窗口时会跳过 WS_EX_TOOLWINDOW，
                 // 清掉它并挂上 APPWINDOW 才能出现在「窗口采集」列表里。
-                // WS_EX_LAYERED 保留 —— OBS 的「Windows 10 (1903+)」捕捉方式走 WGC，
-                // 能正确抓到分层窗口（Rainmeter 同款做法），半透明外观不用牺牲。
+                // 不挂 WS_EX_LAYERED —— OBS 的「Windows 10 (1903+)」走 WGC，
+                // 能正常抓非分层窗口；半透明外观由 DWM 逐像素 alpha 保留。
                 want &= !WS_EX_TOOLWINDOW;
                 want |= WS_EX_APPWINDOW;
             }
@@ -560,8 +616,8 @@ pub mod win32 {
     /// sync_overlay_exstyle 的目标样式纯函数（可单测）：在 `current` 的
     /// 基础上按三个开关位运算出 want 值。
     pub fn want_exstyle(current: isize, transparent: bool, allow_activate: bool) -> isize {
-        let mut want = current;
-        want |= WS_EX_TOOLWINDOW | WS_EX_LAYERED;
+        let mut want = current & !WS_EX_LAYERED;
+        want |= WS_EX_TOOLWINDOW;
         want &= !WS_EX_APPWINDOW;
         if allow_activate {
             want &= !WS_EX_NOACTIVATE;
@@ -943,9 +999,10 @@ mod tests {
         let locked_chat = super::win32::want_exstyle(fresh, true, false);
         assert_eq!(
             locked_chat,
-            WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
-            "TOOLWINDOW/LAYERED/TRANSPARENT 置位，APPWINDOW 清位，NOACTIVATE 置位"
+            WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+            "TOOLWINDOW/TRANSPARENT 置位，LAYERED 清位，APPWINDOW 清位，NOACTIVATE 置位"
         );
+        assert_eq!(locked_chat & WS_EX_LAYERED, 0, "不能挂分层样式");
 
         // 2) 解锁聊天查看态：不穿透但仍不可激活（验收：聊天查看态始终 NOACTIVATE）
         let unlocked_chat = super::win32::want_exstyle(fresh, false, false);
@@ -963,12 +1020,10 @@ mod tests {
         let restored = super::win32::want_exstyle(settings_open, true, false);
         assert_eq!(restored, locked_chat, "关闭设置后与锁定聊天态完全一致");
 
-        // 5) 未知的既有位（其他组件挂的样式）不被误清
-        let extra = 0x0000_0001isize;
-        assert_ne!(
-            super::win32::want_exstyle(extra, false, true) & extra,
-            0,
-            "既有未知位保留"
-        );
+        // 5) 未知的既有位（其他组件挂的样式）不被误清，但 LAYERED 必须清掉
+        let extra = 0x0000_0001isize | WS_EX_LAYERED;
+        let wanted = super::win32::want_exstyle(extra, false, true);
+        assert_ne!(wanted & 0x0000_0001isize, 0, "既有未知位保留");
+        assert_eq!(wanted & WS_EX_LAYERED, 0, "既有 LAYERED 也要清掉");
     }
 }

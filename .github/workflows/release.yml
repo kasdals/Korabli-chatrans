@@ -58,6 +58,10 @@ jobs:
           if ($env:GITHUB_REF -like 'refs/tags/*') { $name = $env:GITHUB_REF -replace 'refs/tags/', '' } else { $name = "v$($env:PKGVER)" }
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/chatrans.exe dist/chatrans.exe
+          # ANGLE runtime: required for transparent GUI on Windows 11 26H2
+          # (the WGL path composites the window as opaque black there).
+          Copy-Item target/release/libEGL.dll, target/release/libGLESv2.dll dist/
+          Copy-Item chatrans/vendor/angle/NOTICE.txt dist/ANGLE-NOTICE.txt
           Copy-Item README.md, LICENSE, README_EN.md dist/
           Compress-Archive -Path dist/* -DestinationPath "chatrans-$name-windows-x64.zip"
           "ZIP=chatrans-$name-windows-x64.zip" >> $env:GITHUB_ENV

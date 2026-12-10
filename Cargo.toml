@@ -5,3 +5,8 @@ members = [
     "parser",
     "chatrans",
 ]
+
+# chatrans 在 Windows 上需要 EGL/ANGLE 才能保留逐像素透明（WGL 在 Win11 26H2
+# 的 AMD OpenGL 路径会把透明窗口合成为纯黑）。
+[patch.crates-io]
+glutin-winit = { path = "vendor/glutin-winit" }
