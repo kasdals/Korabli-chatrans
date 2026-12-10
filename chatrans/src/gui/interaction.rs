@@ -445,6 +445,8 @@ pub mod win32 {
         fn FindWindowW(class: *const u16, title: *const u16) -> isize;
         fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
         fn SetWindowLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
+        fn SetCursor(cursor: *mut c_void) -> *mut c_void;
+        fn ShowCursor(show: i32) -> i32;
         fn CallWindowProcW(
             prev: isize,
             hwnd: isize,
@@ -455,6 +457,9 @@ pub mod win32 {
         fn DefWindowProcW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
         fn GetCursorPos(point: *mut POINT) -> i32;
         fn GetWindowRect(hwnd: isize, rect: *mut RECT) -> i32;
+        fn GetClientRect(hwnd: isize, rect: *mut RECT) -> i32;
+        fn ScreenToClient(hwnd: isize, point: *mut POINT) -> i32;
+        fn GetDpiForWindow(hwnd: isize) -> u32;
         fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
         fn SetWindowPos(
             hwnd: isize,
@@ -477,6 +482,8 @@ pub mod win32 {
     const GWL_EXSTYLE: i32 = -20;
     const GWLP_WNDPROC: i32 = -4;
     const WM_NCHITTEST: u32 = 0x0084;
+    const WM_SETCURSOR: u32 = 0x0020;
+    const HTCLIENT: isize = 1;
     const HTTRANSPARENT: isize = -1;
     const WS_EX_TRANSPARENT: isize = 0x0000_0020;
     const WS_EX_LAYERED: isize = 0x0008_0000;
@@ -512,13 +519,41 @@ pub mod win32 {
 
     /// 点击穿透状态。
     ///
-    /// 不能靠 `WS_EX_LAYERED` 做穿透：该样式会让窗口进入
-    /// `SetLayeredWindowAttributes` 的整窗恒定 alpha 路径（实测 alpha=255），
-    /// 把 winit/DWM 的逐像素透明直接杀掉，面板就会变成不透明黑块。
-    /// 这里改用 `WM_NCHITTEST -> HTTRANSPARENT` 子类化，既保留 DWM 透明，
-    /// 又让鼠标真正穿透到游戏窗口；`WS_EX_TRANSPARENT` 仅作为辅助样式。
+    /// 透明穿透必须同时保留 `WS_EX_LAYERED | WS_EX_TRANSPARENT`：
+    /// 实测只返回 `WM_NCHITTEST -> HTTRANSPARENT` 时，Windows 11 26H2
+    /// 仍会把鼠标点击留在本窗口；加上分层样式后，右键/双击才真正落到
+    /// 下面的桌面或游戏窗口。ANGLE/EGL 路径下分层不会杀掉逐像素透明。
     static CLICK_THROUGH: AtomicBool = AtomicBool::new(false);
     static PREV_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+    static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+    /// 屏幕坐标是否落在窗口顶栏（按钮区）内。
+    fn point_in_top_bar(hwnd: isize, screen_x: i32, screen_y: i32) -> bool {
+        unsafe {
+            let mut point = POINT { x: screen_x, y: screen_y };
+            if ScreenToClient(hwnd, &mut point) == 0 {
+                return false;
+            }
+            let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            if GetClientRect(hwnd, &mut client) == 0 {
+                return false;
+            }
+            let dpi = GetDpiForWindow(hwnd);
+            let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+            let hot = (super::TITLE_BAR_HOT_ZONE_HEIGHT * scale).ceil() as i32;
+            point.x >= 0
+                && point.x < client.right
+                && point.y >= 0
+                && point.y < client.top + hot
+        }
+    }
+
+    fn cursor_in_top_bar(hwnd: isize) -> bool {
+        unsafe {
+            let mut point = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut point) != 0 && point_in_top_bar(hwnd, point.x, point.y)
+        }
+    }
 
     unsafe extern "system" fn overlay_wndproc(
         hwnd: isize,
@@ -527,7 +562,23 @@ pub mod win32 {
         lparam: isize,
     ) -> isize {
         if msg == WM_NCHITTEST && CLICK_THROUGH.load(Ordering::Relaxed) {
+            // 只有顶栏按钮区域可命中；面板主体必须真正透明给游戏，
+            // 否则鼠标移动/点击会被 egui 吃掉。
+            let x = (lparam as u16 as i16) as i32;
+            let y = (((lparam >> 16) & 0xffff) as u16 as i16) as i32;
+            if point_in_top_bar(hwnd, x, y) {
+                return HTCLIENT;
+            }
             return HTTRANSPARENT;
+        }
+        if msg == WM_SETCURSOR && CLICK_THROUGH.load(Ordering::Relaxed) {
+            // HTTRANSPARENT 只影响命中测试；WM_SETCURSOR 仍会发到本窗口，
+            // 不拦掉的话 winit 会把默认箭头重新显示在游戏画面上。
+            // 顶栏按钮区例外：那里需要正常显示鼠标指针。
+            if !cursor_in_top_bar(hwnd) {
+                unsafe { SetCursor(std::ptr::null_mut()) };
+                return 1;
+            }
         }
         let prev = PREV_WNDPROC.load(Ordering::Relaxed);
         if prev != 0 {
@@ -547,19 +598,26 @@ pub mod win32 {
         }
     }
 
+    /// 锁定态隐藏/恢复系统鼠标指针（ShowCursor 按次计数，只在状态变化时调用）。
+    pub fn set_cursor_hidden(hidden: bool) {
+        if CURSOR_HIDDEN.swap(hidden, Ordering::Relaxed) != hidden {
+            unsafe {
+                ShowCursor(if hidden { 0 } else { 1 });
+            }
+        }
+    }
+
     /// 切换点击穿透。
     pub fn apply_click_through(hwnd: isize, on: bool) {
         install_click_through_hook(hwnd);
         CLICK_THROUGH.store(on, Ordering::Relaxed);
         unsafe {
             let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let mut next = if on {
-                cur | WS_EX_TRANSPARENT
+            let next = if on {
+                cur | WS_EX_TRANSPARENT | WS_EX_LAYERED
             } else {
-                cur & !WS_EX_TRANSPARENT
+                cur & !(WS_EX_TRANSPARENT | WS_EX_LAYERED)
             };
-            // 彻底清掉分层样式，恢复 winit 的 DWM 逐像素透明。
-            next &= !WS_EX_LAYERED;
             if next != cur {
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
             }
@@ -574,8 +632,7 @@ pub mod win32 {
     /// 面板的标准扩展样式整体校对（QA Bug#3）：
     ///   · WS_EX_TOOLWINDOW 置位 —— 不进 Alt-Tab（设计文档第 3 节第 10 条）；
     ///   · WS_EX_APPWINDOW 清位 —— winit 自己会挂上，导致面板出现在 Alt-Tab；
-    ///   · WS_EX_LAYERED 必须清位（否则整窗恒定 alpha，逐像素透明失效）；
-    ///     WS_EX_TRANSPARENT 按 `transparent` 参数；
+    ///   · 穿透态保留 WS_EX_LAYERED | WS_EX_TRANSPARENT；解锁/设置态两者都清掉；
     ///   · WS_EX_NOACTIVATE 按 `allow_activate` 参数（S5 QA 修复）：聊天
     ///     查看态保持置位（点击不激活、不抢游戏焦点）；设置视图打开期间
     ///     清除——用户明确要交互，点击必须能激活窗口、键盘才能进输入框；
@@ -616,7 +673,7 @@ pub mod win32 {
     /// sync_overlay_exstyle 的目标样式纯函数（可单测）：在 `current` 的
     /// 基础上按三个开关位运算出 want 值。
     pub fn want_exstyle(current: isize, transparent: bool, allow_activate: bool) -> isize {
-        let mut want = current & !WS_EX_LAYERED;
+        let mut want = current;
         want |= WS_EX_TOOLWINDOW;
         want &= !WS_EX_APPWINDOW;
         if allow_activate {
@@ -625,9 +682,9 @@ pub mod win32 {
             want |= WS_EX_NOACTIVATE;
         }
         if transparent {
-            want |= WS_EX_TRANSPARENT;
+            want |= WS_EX_TRANSPARENT | WS_EX_LAYERED;
         } else {
-            want &= !WS_EX_TRANSPARENT;
+            want &= !(WS_EX_TRANSPARENT | WS_EX_LAYERED);
         }
         want
     }
@@ -999,10 +1056,10 @@ mod tests {
         let locked_chat = super::win32::want_exstyle(fresh, true, false);
         assert_eq!(
             locked_chat,
-            WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
-            "TOOLWINDOW/TRANSPARENT 置位，LAYERED 清位，APPWINDOW 清位，NOACTIVATE 置位"
+            WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE,
+            "TOOLWINDOW/TRANSPARENT/LAYERED 置位，APPWINDOW 清位，NOACTIVATE 置位"
         );
-        assert_eq!(locked_chat & WS_EX_LAYERED, 0, "不能挂分层样式");
+        assert_ne!(locked_chat & WS_EX_LAYERED, 0, "穿透态必须保留分层样式");
 
         // 2) 解锁聊天查看态：不穿透但仍不可激活（验收：聊天查看态始终 NOACTIVATE）
         let unlocked_chat = super::win32::want_exstyle(fresh, false, false);

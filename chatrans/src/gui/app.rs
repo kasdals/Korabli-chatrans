@@ -803,6 +803,10 @@ impl PanelApp {
     // ── 点击穿透（锁定态）───────────────────────────────────────────────
 
     fn set_interactive(&mut self, on: bool) {
+        #[cfg(windows)]
+        if on && self.hwnd != 0 {
+            win32::set_cursor_hidden(false);
+        }
         if self.interactive == on {
             return;
         }
@@ -830,6 +834,7 @@ impl PanelApp {
             if !self.locked {
                 self.inside_since = None;
                 self.set_interactive(true);
+                win32::set_cursor_hidden(false);
                 return;
             }
 
@@ -841,6 +846,11 @@ impl PanelApp {
             let inside_window = cx >= l && cx < r && cy >= t && cy < b;
             let hot_zone = (TITLE_BAR_HOT_ZONE_HEIGHT * ctx.pixels_per_point()) as i32;
             let inside_title_bar = inside_window && cy < t + hot_zone;
+            // 锁定态且尚未接管时，面板主体不显示系统指针；顶栏按钮区例外。
+            #[cfg(windows)]
+            win32::set_cursor_hidden(
+                inside_window && self.locked && !self.interactive && !inside_title_bar,
+            );
 
             // 这一帧光标走了多远（屏幕像素）。第一次见到光标按"刚动过"算。
             let moved = match self.hover_prev {
@@ -896,6 +906,10 @@ impl PanelApp {
         #[cfg(windows)]
         if self.hwnd != 0 {
             win32::sync_overlay_exstyle(self.hwnd, !self.interactive, self.settings.is_open());
+            // `set_interactive(false)` 在启动时可能因为状态本来就是 false 而提前返回，
+            // 所以这里也要安装/刷新 WM_NCHITTEST 穿透 hook，否则锁定态首帧
+            // 仍会接收鼠标消息并把系统光标显示出来。
+            win32::apply_click_through(self.hwnd, !self.interactive);
         }
     }
 
@@ -973,6 +987,10 @@ impl PanelApp {
         }
 
         // 空闲：光标形状提示 + 按下开始拖/缩
+        if self.locked && !self.interactive {
+            // 锁定且尚未接管时，面板对鼠标完全透明，光标也不应出现。
+            ctx.set_cursor_icon(CursorIcon::None);
+        }
         if let Some(pos) = pointer_pos {
             // 锁定态：连缩放光标都不显示 —— 暗示"这里能拉"与"已锁定"自相矛盾
             let edges = if self.locked {
@@ -980,7 +998,13 @@ impl PanelApp {
             } else {
                 interaction::hit_test_edges(pos, self.window_size)
             };
-            ctx.set_cursor_icon(cursor_for(edges));
+            // 锁定且尚未接管时，面板主体不显示系统光标；顶栏按钮区例外。
+            let cursor = if self.locked && !self.interactive && !self.topbar_rect.contains(pos) {
+                CursorIcon::None
+            } else {
+                cursor_for(edges)
+            };
+            ctx.set_cursor_icon(cursor);
 
             if pressed && !self.locked {
                 // 命中判定用 egui 局部坐标（窗口几何），位移起点用屏幕坐标
