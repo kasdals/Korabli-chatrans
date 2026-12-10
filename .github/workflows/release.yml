@@ -60,7 +60,10 @@ jobs:
           Copy-Item target/release/chatrans.exe dist/chatrans.exe
           # ANGLE runtime: required for transparent GUI on Windows 11 26H2
           # (the WGL path composites the window as opaque black there).
-          Copy-Item target/release/libEGL.dll, target/release/libGLESv2.dll dist/
+          # Copy from the tracked vendor directory: the build cache may reuse a
+          # compiled chatrans binary without rerunning its build.rs.
+          Copy-Item chatrans/vendor/angle/x64/libEGL.dll dist/
+          Copy-Item chatrans/vendor/angle/x64/libGLESv2.dll dist/
           Copy-Item chatrans/vendor/angle/NOTICE.txt dist/ANGLE-NOTICE.txt
           Copy-Item README.md, LICENSE, README_EN.md dist/
           Compress-Archive -Path dist/* -DestinationPath "chatrans-$name-windows-x64.zip"
